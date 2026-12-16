@@ -1,0 +1,9 @@
+.DS_Store
+.Rhistory
+.Rprofile
+.Rproj.user/
+NEONFluxComponents/
+*.csv
+plots/
+*.html
+renv/

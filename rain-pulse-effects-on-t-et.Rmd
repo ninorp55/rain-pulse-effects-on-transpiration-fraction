@@ -1,0 +1,1806 @@
+---
+title: "Rain pulse effects on T/ET"
+author: "Nina Preussler"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup_knitr, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning=FALSE, message=FALSE, results = 'markup')
+```
+
+```{r packages}
+library(here)
+library(tidyverse)
+library(stringr)
+library(tidyr)
+library(sf)
+library(tmap)
+library(data.table)
+library(lutz) # for finding out time zone  
+```
+
+```{r, results='hide'}
+# create plot dir if it does not exist
+fig_dir <- here("plots")
+ifelse(!dir.exists(file.path(fig_dir)),
+        dir.create(file.path(fig_dir)),
+        "Exists")
+```
+
+
+# Drydown identification 
+
+## Load meteorological data for all sites
+
+- convert timestep since it is reported in UTC but offset means that sometimes local daytime (solar radiation > 10 W m${-2}$) extends to the next UTC day = problematic for later daytime averaging
+- aggregate to daily: sum of precipitation, mean of soil moisture
+
+```{r}
+
+# all sites have 4-digit code --> read from directory names
+site_names <- list.files(here("NEONFluxComponents"))
+site_names <- site_names[nchar(site_names) == 4]   
+
+all_meteo <- list()
+all_meteo_daily <- list()
+
+# load site metadata
+metadata_filename <- list.files(
+  path = here(), pattern = "metadata.*\\.csv$",
+  ignore.case = TRUE, full.names = TRUE
+) # recognize file (name can change based on download data) 
+site_info <- read.csv(metadata_filename)
+
+for (site in site_names) {
+  
+  meteo_site <- read.csv(here(paste0('NEONFluxComponents/', site,'/MeteorologicalVariables.csv')))
+  meteo_site$site <- site
+  
+  # get site coordinates and use to determine site's time zone
+  lat <- site_info %>% filter(site_id == site) %>% pull(latitude)
+  lon <- site_info %>% filter(site_id == site) %>% pull(longitude)
+  tz <- tz_lookup_coords(lat, lon, method = "accurate")
+  
+  # adjust the timestep column from UTC to local time
+  meteo_site <- meteo_site %>%
+    mutate(
+      timestep_utc = ymd_hms(X, tz = "UTC"),
+      timestep = with_tz(timestep_utc, tz) # local time
+    ) %>%
+    select(site, timestep_utc, timestep, SolarRadIn, SoilMoisture, Rain, AirTemperature, vpd)
+  
+  all_meteo[[site]] <- meteo_site
+  
+  meteo_daily_site <- meteo_site %>%
+    group_by(date = date(timestep)) %>%
+    summarise(
+      Rs = sum(SolarRadIn, na.rm = TRUE),
+      Pre = sum(Rain, na.rm = TRUE),
+      # RH = mean(RH, na.rm=TRUE),
+      SM_count = sum(!is.na(SoilMoisture)),
+      SM_mean = mean(SoilMoisture, na.rm=TRUE),
+      .groups = 'drop'
+      ) 
+  meteo_daily_site$site <- site
+
+  all_meteo_daily[[site]] <- meteo_daily_site
+}
+
+meteo_daily <- bind_rows(all_meteo_daily)
+meteo <- bind_rows(all_meteo)
+
+```
+
+## Check for drydown conditions
+
+- soil moisture increase to previous day is > 0.01 m$^3$ m$^{-3}$
+- followed by at least four days of drying
+
+```{r}
+
+# first simply flag meaningful increases (> 0.01) and all decreases
+meteo_daily <- meteo_daily %>%
+  group_by(site) %>%
+  mutate(
+    sm_change = SM_mean - lag(SM_mean),
+    sm_inc = sm_change > 0.01,
+    sm_dec = sm_change < 0
+  ) %>%
+  ungroup()
+
+# now create function to check how many consecutive drydown days there are (must be at least 4)
+# function developed with Claude
+count_consecutive_decrease <- function(is_decrease) {
+  # for each position, count how many consecutive TRUE values start there (looking forward)
+  n <- length(is_decrease)
+  run_len <- integer(n)
+  running <- 0
+  # walk backwards: if today is a decrease, run length = 1 + tomorrow's run length
+  for (i in n:1) {
+    if (!is.na(is_decrease[i]) && is_decrease[i]) {
+      running <- running + 1
+    } else {
+      running <- 0
+    }
+    run_len[i] <- running
+  }
+  run_len
+}
+
+# apply function
+meteo_daily <- meteo_daily %>%
+  group_by(site) %>%
+  arrange(date) %>%
+  mutate(
+    sm_dec_days_from_here = count_consecutive_decrease(sm_dec) # starting at day i, how many consecutive decreasing days follow (including day i itself, if it's a decrease)
+  ) %>%
+  ungroup()
+
+# now identify start dates
+# if: on that day SM pulse + following 4+ days decrease
+meteo_daily <- meteo_daily %>%
+  group_by(site) %>%
+  arrange(date) %>%
+  mutate(
+    drydown_start = sm_inc &
+                     lead(sm_dec_days_from_here, 1) >= 4,
+    drydown_length = ifelse(drydown_start, lead(sm_dec_days_from_here, 1), NA_integer_)
+  ) %>%
+  ungroup()
+
+```
+
+visualize drydown and precipitation interaction
+
+```{r}
+
+sites_w_drydown <- meteo_daily %>% 
+  filter(drydown_start) %>% 
+  select(site) %>% 
+  distinct() %>%
+  sample_n(10)
+
+viz_drydowns <- function(site_name, start_date='2021-01-01', end_date='2021-12-31') {
+  
+  data <- meteo_daily %>% 
+    filter(
+      site == site_name,
+      between(date, as.Date(start_date),as.Date(end_date))
+      )
+
+  drydown_points <- meteo_daily %>% 
+    filter(
+      site == site_name,
+      drydown_start == TRUE,
+      between(date, as.Date(start_date), as.Date(end_date))
+      ) %>%
+    mutate(drydown_end_date = date + drydown_length)
+  
+  precip_pulse_points <- meteo_daily %>% 
+    filter(
+      site == site_name,
+      Pre > 0, 
+      between(date, as.Date(start_date),as.Date(end_date))
+      )
+  
+  p <- ggplot(data, aes(date, SM_mean)) +
+    geom_rect(data = drydown_points, 
+              aes(xmin=date, xmax=drydown_end_date, ymin=-Inf, ymax=Inf),
+              fill='darkgrey', alpha=.6) +
+    geom_vline(data=drydown_points, aes(xintercept = date), color='darkgrey', linetype = 'dashed') +
+    geom_vline(data=drydown_points, aes(xintercept = drydown_end_date), color='darkgrey', linetype = 'dashed') +
+    geom_line() +
+    labs(
+      #title = paste('Drydowns at', site_name),
+      x = year(data$date)[1],
+      y = expression(Soil~moisture~(m^3~m^{-3})),
+      size = expression(atop(Precipitation, (mm~d^{-1})))) +
+    geom_point(data=precip_pulse_points, aes(date, SM_mean, size=Pre), color = 'darkblue', alpha=.4) +
+    scale_x_date(
+      date_labels = "%d %b",   # e.g. 05 Mar 2024
+      date_breaks = "2 weeks",
+      date_minor_breaks = "1 week"
+    )
+    
+  ggsave(here(paste0('plots/drydown_', site_name, '.png')), p, 
+         width = 6, height = 2.5, dpi = 300)
+  
+  rm(p)
+}
+
+viz_drydowns('BLAN', start_date='2021-04-01', end_date='2021-07-01') 
+viz_drydowns('OSBS', start_date='2022-05-01', end_date='2022-07-15') 
+viz_drydowns('UKFS', start_date='2020-06-15', end_date='2020-08-15') 
+viz_drydowns('BART', start_date='2020-04-01', end_date='2020-10-30') 
+viz_drydowns('DSNY', start_date='2021-07-01', end_date='2021-10-15') 
+
+```
+
+
+create df with event overview
+
+```{r}
+drydown_events <- meteo_daily %>%
+  filter(drydown_start) %>%
+  select(site, start_date = date, drydown_length) %>%
+  group_by(site, year = lubridate::year(start_date)) %>%
+  arrange(start_date) %>%
+  mutate(event_nr = row_number(),
+         event_id = paste(site, year, event_nr, sep = "_"),
+         end_date = start_date + drydown_length) %>%
+  ungroup() %>%
+  select(site, event_id, start_date, end_date, drydown_length) %>%
+  arrange(site, start_date)
+
+drydown_events %>%
+  group_by(site) %>%
+  summarise(nr_events = n()) %>%
+  arrange(desc(nr_events))
+```
+
+
+# Transpiration data
+
+for now using CEC method
+
+```{r}
+
+load_data <- function(site_names, method_name, method_abb, filter_daytime=TRUE) {
+  
+  # for aggregating all data
+  all_data_long <- list() 
+  
+  for (site in site_names) {
+    
+    rel_path <- paste0('NEONFluxComponents/', site,'/part', method_name, '.csv')
+    raw_data <- read.csv(here(rel_path))
+    
+    t_col = paste0("T", method_abb)
+    e_col = paste0("E", method_abb)
+    
+    # clean up column names and format
+    data <- raw_data %>%
+      transmute(
+        site = site,
+        timestep_utc = ymd_hms(sub("\\+00:00", "", X), tz = "UTC"), 
+        Tr = .data[[t_col]],
+        E = .data[[e_col]]
+        ) 
+
+    # add to list
+    all_data_long[[paste(site, method_name, sep = '_')]] <- data
+  }
+  
+  # combine all in one df
+  return(bind_rows(all_data_long)) 
+} 
+  
+data_et <- load_data(site_names, "CEC", "cec")
+
+```
+
+merge with solar radiation data (merge on UTC so that actual local time is correctly matched),
+then subset to daytime data based on solar radiation threshold (> 10 W m$^{-2}$)
+
+```{r}
+
+data_et_daytime <- data_et %>%
+  left_join(meteo %>% select(site, timestep_utc, timestep, SolarRadIn), by = join_by(site, timestep_utc)) %>%
+  filter(SolarRadIn > 10) %>%
+  mutate(date = date(timestep))
+
+```
+
+extract just relevant drydown data, for now:
+
+- start day (pulse)
+- drydown phase
+
+Later add:
+
+- day before pulse 
+
+```{r}
+
+# add corresponding event_ID (use data.table logic since fuzzyjoin crashes session)
+dt_grid <- as.data.table(data_et_daytime) 
+dt_events <- as.data.table(drydown_events) 
+dt_grid[dt_events, event_id := i.event_id, on = .(site, date >= start_date, date <= end_date)] 
+drydown_et_daytime <- as_tibble(dt_grid) %>%
+  filter(!is.na(event_id))
+
+```
+
+## Daily aggregation
+
+```{r}
+
+drydown_et_daytime_daily <- drydown_et_daytime %>%
+  group_by(site, event_id, date) %>%
+  summarise(
+    frac_non_missing = sum(!is.na(Tr)) / n(),
+    Tr = mean(Tr, na.rm=TRUE),
+    E = mean(E, na.rm=TRUE),
+    .groups = 'drop'
+  )
+
+```
+
+add indicator of drydown phase and pre-pulse day's value for reference
+
+```{r}
+
+drydown_et_daytime_daily <- drydown_et_daytime_daily %>%
+  group_by(event_id) %>%
+  mutate(phase = ifelse(row_number() == 1, 'pulse', 'drydown')) %>%
+  ungroup()
+
+# get the days before the pulses
+pre_pulse_days <- drydown_et_daytime_daily %>%
+  filter(phase == 'pulse') %>%
+  mutate(date = date - 1) %>%
+  select(site, date)
+
+# extract data corresponding to days and aggregate to daily
+pre_pulse_daily <- data_et_daytime %>%
+  semi_join(pre_pulse_days, by = join_by(site, date)) %>%
+  group_by(site, date) %>%
+  summarise(
+    frac_non_missing = sum(!is.na(Tr)) / n(),
+    Tr = mean(Tr, na.rm=TRUE),
+    E = mean(E, na.rm=TRUE),
+    .groups = 'drop'
+  ) %>%
+  mutate(phase = 'pre')
+
+# combine
+drydown_et_daytime_daily <- bind_rows(drydown_et_daytime_daily, pre_pulse_daily) %>%
+  arrange(site, date) %>%
+  # add event_id to pre day
+  mutate(event_id = ifelse(phase == 'pre', lead(event_id), event_id)) %>%
+  # add ET and T_ET
+  mutate(
+    ET = Tr + E,
+    T_ET = Tr / ET
+    )
+
+
+```
+
+
+## Influence of daily values on daily mean
+
+```{r}
+
+library(ggdensity)
+
+frac_bin_width <- 0.025
+
+# add grouping variable
+drydown_et_daytime_daily_plot <- drydown_et_daytime_daily %>%
+  mutate(frac_bin = ((frac_non_missing %/% frac_bin_width) + 1) * frac_bin_width)
+
+ggplot(drydown_et_daytime_daily_plot, aes(frac_non_missing, Tr)) +
+  geom_boxplot(aes(group = frac_bin)) +
+  geom_vline(xintercept = 0.7, color = 'red', linetype = 'dashed') +
+  labs(
+    x = 'Fraction of non-missing data',
+    y = expression(Mean~daytime~transpiration~(W~m^{-2}))
+  ) +
+  geom_hdr_rug()
+
+ggsave(here('plots/mean_tr_by_data_availability.png'),
+       width = 6, height = 3, dpi = 300)
+
+ggplot(drydown_et_daytime_daily_plot, aes(frac_non_missing, Tr/(Tr+E))) +
+  geom_boxplot(aes(group = frac_bin)) +
+  geom_vline(xintercept = 0.7, color = 'red', linetype = 'dashed') +
+  labs(
+    x = 'Fraction of non-missing data',
+    y = 'T/ET'
+  ) +
+  geom_hdr_rug()
+```
+
+--> I would say 0.7 is a justifiable threshold
+
+## Filter based on data coverage
+
+select only events where each day's data coverage is above threshold
+
+```{r}
+
+non_missing_threshold <- 0.7
+
+drydown_et_daytime_daily_hc <- drydown_et_daytime_daily %>%
+  group_by(event_id) %>%
+  filter(all(frac_non_missing >= 0.7)) %>%
+  ungroup() 
+
+# check how many events per site remain
+drydown_events %>%
+  filter(event_id %in% drydown_et_daytime_daily_hc$event_id) %>%
+  group_by(site) %>%
+  summarise(n_events = n()) %>%
+  arrange(desc(n_events))
+
+```
+
+
+# Drydown effects
+
+## Influence of SM
+
+add soil moisture data
+
+```{r}
+
+drydown_et_daytime_daily_hc <- drydown_et_daytime_daily_hc %>%
+  left_join(meteo_daily %>% select(date, site, SM_mean, sm_change), by=join_by(site, date))
+
+```
+
+extract relevant info for each event:
+
+- difference of ET variables between pre-pulse day and each event day
+- antecedent SM (on "pre" day)
+- SM pulse magnitude (SM change from pre- to pulse day)
+
+```{r}
+
+# add days after pulse counter
+drydown_et_daytime_daily_hc <- drydown_et_daytime_daily_hc %>%
+  group_by(event_id) %>%
+  arrange(date, .by_group = TRUE) %>%
+  mutate(days_after_pulse = as.numeric(date - date[phase == "pulse"])) %>%
+  ungroup()
+
+# filter out problematic events (no pre-day)
+drydown_et_daytime_daily_hc <- drydown_et_daytime_daily_hc %>%
+  filter(!event_id %in% c('KONA_2020_3', 'UKFS_2019_1'))
+
+# extract antecedent SM and SM pulse magnitude on corresponding days
+event_sm <- drydown_et_daytime_daily_hc %>%
+  group_by(event_id) %>%
+  summarise(
+    sm_antecedent = SM_mean[phase == "pre"],
+    sm_pulse      = sm_change[phase == "pulse"],
+    .groups = "drop"
+  )
+
+# compute diff for each drydown day compared to pre-pulse
+event_diffs <- drydown_et_daytime_daily_hc %>%
+  group_by(event_id) %>%
+  mutate(across(
+    c(Tr, E, ET, T_ET),
+    ~ .x - .x[phase == "pre"],
+    .names = "d_{.col}"
+  )) %>%
+  ungroup() %>%
+  filter(phase != "pre") %>%
+  select(event_id, days_after_pulse, starts_with("d_"))
+
+```
+
+### Classification
+
+based on antecedent soil moisture and soil moisture pulse magnitude
+
+uses soil moisture data across all events (even low coverage), but filters out sites without enough events with SM data (classification might not be representative)
+
+group the events within each site:
+
+- wet or dry (antecedent soil moisture),
+- high or low pulse (SM pulse magnitude)
+
+
+```{r}
+
+# add columns "sm_ante" and "sm_pulse" for each event
+events_dt <- as.data.table(drydown_events)
+sm_dt <- as.data.table(meteo_daily)
+
+
+# ante: meteo value from the day before start_date
+sm_ante_dt <- copy(sm_dt)[, date := date + 1]
+
+events_dt[
+  sm_ante_dt,
+  `:=`(
+    sm_ante       = i.SM_mean,
+    sm_ante_count = i.SM_count
+  ),
+  on = .(site, start_date == date)
+]
+
+# pulse: meteo value on start_date
+events_dt[
+  sm_dt,
+  `:=`(
+    sm_pulse       = i.sm_change,
+    sm_pulse_count = i.SM_count
+  ),
+  on = .(site, start_date == date)
+]
+
+drydown_events <- as_tibble(events_dt) 
+
+# compute the median antecedent soil moisture and pulse magnitude per site
+median_by_site <- drydown_events %>%
+  # filter out events with few SM measurements (maybe not representative)
+  filter(
+    sm_ante_count >= 10,
+    sm_pulse_count >= 10) %>%
+  group_by(site) %>%
+  summarise(
+    median_sm_ante = median(sm_ante),
+    median_sm_pulse = median(sm_pulse),
+    n_events = n(),
+    .groups = 'drop'
+  )
+
+library(patchwork)
+
+p1 <- ggplot(median_by_site, aes(median_sm_ante)) +
+  geom_histogram() +
+  xlab('Median antecedent soil moisture')
+p2 <- ggplot(median_by_site, aes(median_sm_pulse)) +
+  geom_histogram() +
+  xlab('Median soil moisture pulse magnitude')
+p1+p2
+
+# add classifier columns in event df
+drydown_events <- drydown_events %>%
+  inner_join(median_by_site, by='site') %>%
+  mutate(
+    wet = sm_ante > median_sm_ante,
+    strong = sm_pulse > median_sm_pulse,
+    class = case_when(
+      wet & strong ~ 'high SM & large pulse',
+      wet & !strong ~ 'high SM & small pulse',
+      !wet & strong ~ 'low SM & large pulse',
+      !wet & !strong ~ 'low SM & small pulse',
+      .default = NA_character_
+    )
+  )
+
+# ggplot(meteo_daily, aes(SM_count, SM_mean, group = SM_count)) +
+#   geom_boxplot() +
+#   facet_wrap(~site)
+```
+
+now let's subset the classification to our "high coverage" events (and filter out events from sites with very few data for comparison (total n_events per site))
+
+```{r}
+
+drydown_events_hc <- drydown_events %>%
+  semi_join(drydown_et_daytime_daily_hc, by='event_id') %>%
+  filter(n_events >= 9) %>% # at least 9 reference events
+  group_by(site) %>%
+  filter(n() >= 3) %>% # at least 3 high-coverage events
+  ungroup()
+
+drydown_et_daytime_daily_hc <- drydown_et_daytime_daily_hc %>%
+  semi_join(drydown_events_hc, by='event_id')
+
+# subset diff df based on these events
+event_diffs_hc <- event_diffs %>%
+  semi_join(drydown_events_hc, by='event_id')
+
+```
+
+# Classification dry and mesic sites
+
+```{r}
+mean_annual_precip <- meteo %>%
+  group_by(site, year = year(timestep)) %>%
+  summarise(
+    total_precip = sum(Rain, na.rm=TRUE),
+    .groups = 'drop'
+  ) %>%
+  filter(between(year, 2019, 2023)) %>%
+  group_by(site) %>%
+  summarise(
+    map = mean(total_precip),
+    .groups = 'drop'
+  ) %>% 
+  arrange(map)
+
+mean_annual_precips <- mean_annual_precip %>%
+  left_join(site_info %>% transmute(site = site_id, map_ref = mean_annual_precipitation_mm), by='site') %>%
+  mutate(hydro_class = ifelse(map_ref >= 500, 'mesic', 'dryland'))
+  
+mean_annual_precips
+```
+
+there is some mismatch and probably some missing data --> let's use the site metadata as reference
+
+# Plots
+
+```{r}
+# add event classification
+drydown_et_daytime_daily_hc <- drydown_et_daytime_daily_hc %>%
+  left_join(drydown_events %>% select(event_id, class), by = join_by(event_id))
+
+# add ecosystem classification
+drydown_et_daytime_daily_hc <- drydown_et_daytime_daily_hc %>%
+  left_join(mean_annual_precips %>% select(site, hydro_class), by='site')
+```
+
+
+```{r}
+# Builds the polygon vertices for one class: original points plus the exact
+# interpolated crossing points, each assigned to a run (a stretch of days on the same side).
+build_ribbon_data <- function(d) {
+  d <- d %>%
+    arrange(days_after_pulse) %>%
+    mutate(
+      diff   = med - overall_med,
+      side   = diff >= 0,                                  # TRUE = at/above overall median
+      run_id = cumsum(side != lag(side, default = first(side)))
+    )
+  
+  pts <- d %>% select(days_after_pulse, med, overall_med, side, run_id)
+  if (nrow(d) < 2) return(pts)
+  
+  # segments (i -> i+1) where the side changes
+  i <- which(d$side[-nrow(d)] != d$side[-1])
+  if (length(i) == 0) return(pts)
+  
+  x1 <- d$days_after_pulse[i];  x2 <- d$days_after_pulse[i + 1]
+  d1 <- d$diff[i];              d2 <- d$diff[i + 1]
+  
+  # x where the linear interpolation of (med - overall_med) hits zero
+  xc <- x1 + (-d1) * (x2 - x1) / (d2 - d1)
+  # value of both lines at that x (they are equal there by construction)
+  yc <- d$overall_med[i] +
+    (xc - x1) / (x2 - x1) * (d$overall_med[i + 1] - d$overall_med[i])
+  
+  # each crossing is added twice: once to the run that ends, once to the run that starts
+  crossings <- bind_rows(
+    tibble(days_after_pulse = xc, med = yc, overall_med = yc,
+           side = d$side[i],     run_id = d$run_id[i]),
+    tibble(days_after_pulse = xc, med = yc, overall_med = yc,
+           side = d$side[i + 1], run_id = d$run_id[i + 1])
+  )
+  
+  bind_rows(pts, crossings) %>% arrange(run_id, days_after_pulse)
+}
+
+
+plot_pulse_response <- function(df, hydro, var = "T_ET", ylab = "T/ET",
+                                day_range = c(-1, 4), v_just = 1.4,
+                                col_above = "yellowgreen", col_below = "indianred") {
+  
+  df_h <- df %>%
+    filter(hydro_class == hydro,
+           between(days_after_pulse, day_range[1], day_range[2]))
+  
+  # overall median per day across all classes of this ecosystem type
+  overall_df <- df_h %>%
+    group_by(days_after_pulse) %>%
+    summarise(overall_med = median(.data[[var]], na.rm = TRUE), .groups = "drop")
+  
+  # per-class median per day, with the overall median attached
+  class_df <- df_h %>%
+    group_by(class, days_after_pulse) %>%
+    summarise(med = median(.data[[var]], na.rm = TRUE), .groups = "drop") %>%
+    left_join(overall_df, by = "days_after_pulse") %>%
+    filter(!is.na(med), !is.na(overall_med))
+  
+  # number of events per class
+  n_df <- df_h %>%
+    distinct(event_id, class) %>%
+    count(class)
+  
+  # ribbon polygons incl. exact crossing points, computed separately per class
+  ribbon_df <- class_df %>%
+    group_by(class) %>%
+    group_modify(~ build_ribbon_data(.x)) %>%
+    ungroup()
+  
+  ggplot(class_df, aes(days_after_pulse, med)) +
+    # shaded pulse day (-0.5 to 0.5)
+    annotate("rect", xmin = -0.5, xmax = 0.5, ymin = -Inf, ymax = Inf,
+             fill = "grey", alpha = 0.6) +
+    geom_ribbon(
+      data = ribbon_df,
+      aes(ymin = overall_med, ymax = med, fill = side,
+          group = interaction(class, run_id)),
+      alpha = 0.3
+    ) +
+    geom_line(aes(y = overall_med), color = "grey50") +
+    geom_line() +
+    geom_point() +
+    geom_text(
+      data = n_df,
+      aes(x = Inf, y = Inf, label = paste0("n = ", n)),
+      hjust = 1.1, vjust = v_just, size = 3.5, inherit.aes = FALSE
+    ) +
+    facet_wrap(~ class, nrow = 2, ncol = 2) +
+    scale_fill_manual(values = c(`TRUE` = col_above, `FALSE` = col_below), guide = "none") +
+    scale_x_continuous(breaks = day_range[1]:day_range[2]) +
+    labs(
+      x = "Days after pulse",
+      y = ylab,
+      title = hydro # paste0("Rain pulse effects in ", hydro, " ecosystems")
+    )
+}
+
+plot_pulse_response(drydown_et_daytime_daily_hc, 'mesic', var = "T_ET", ylab = "T/ET",
+                    day_range = c(-1, 4),
+                    col_above = "yellowgreen", col_below = "indianred")
+ggsave(here('plots/pulse_effect_mesic.png'),
+       width = 6, height = 3, dpi = 300)
+
+plot_pulse_response(drydown_et_daytime_daily_hc, 'dryland', var = "T_ET", ylab = "T/ET",
+                    day_range = c(-1, 4),
+                    col_above = "yellowgreen", col_below = "indianred")
+ggsave(here('plots/pulse_effect_dryland.png'),
+       width = 6, height = 3, dpi = 300)
+```
+
+
+plot soil moisture dynamics 
+
+```{r}
+
+# get the median value across classes
+median_sm_df <- drydown_et_daytime_daily_hc %>%
+  filter(between(days_after_pulse, -1, 4)) %>%
+  group_by(hydro_class, class, days_after_pulse) %>%
+  summarise(med = median(SM_mean), .groups = 'drop')
+
+# named color palette
+class_colors <- c(
+  "high SM & large pulse" = "#08519c", 
+  "high SM & small pulse" = "#6baed6",  
+  "low SM & large pulse"  = "#8c510a",  
+  "low SM & small pulse"  = "#dfa54a"  
+)
+
+ggplot(median_sm_df, aes(days_after_pulse, med, color=class)) +
+  annotate("rect", xmin = -0.5, xmax = 0.5, ymin = -Inf, ymax = Inf,
+           fill = "grey", alpha = 0.6) +
+  geom_point() +
+  geom_line() + 
+  scale_color_manual(values = class_colors) +
+  facet_wrap(~hydro_class) +
+  labs(
+    x = 'Days after pulse',
+    y = 'Median soil moisture',
+    color = element_blank(),
+    #title = 'Rain pulse effects on soil moisture by event class'
+  )
+
+ggsave(here('plots/pulse_effect_sm_comparison_by_class.png'),
+       width = 6, height = 2, dpi = 300)
+
+```
+
+
+Combine all events (no diff between event category) and compare mesic vs. dryland
+
+```{r}
+
+# get the median value for each hydro class
+median_t_et_df <- drydown_et_daytime_daily_hc %>%
+  filter(between(days_after_pulse, -1, 4)) %>%
+  group_by(hydro_class, days_after_pulse) %>%
+  summarise(med = median(T_ET), .groups = 'drop') 
+
+# events per hydro class
+median_t_et_df <- drydown_et_daytime_daily_hc %>%
+  distinct(event_id, hydro_class) %>%
+  group_by(hydro_class) %>%
+  summarise(n = n(), .groups = 'drop') %>%
+  right_join(median_t_et_df, by = 'hydro_class') %>%
+  mutate(hydro_class_label = paste0(hydro_class, "\n(", n, " events)"))
+
+ggplot(median_t_et_df, aes(days_after_pulse, med, color = hydro_class_label)) +
+  # geom_rect(aes(x = 0, width = 1, ymin = -Inf, ymax = Inf), inherit.aes = FALSE, fill='grey', alpha=.4) +
+  annotate("rect", xmin = -0.5, xmax = 0.5, ymin = -Inf, ymax = Inf,
+           fill = "grey", alpha = 0.6) +
+  geom_point() +
+  geom_line() + 
+  labs(
+    x = 'Days after pulse',
+    y = 'T/ET',
+    color = 'Ecosystem type'
+    #title = 'Rain pulse effects in mesic ecosystems'
+  )
+
+ggsave(here('plots/pulse_effect_comparison.png'),
+       width = 6, height = 3, dpi = 300)
+
+# compare soil moisture
+median_sm_df <- drydown_et_daytime_daily_hc %>%
+  filter(between(days_after_pulse, -1, 4)) %>%
+  group_by(hydro_class, days_after_pulse) %>%
+  summarise(med = median(SM_mean), .groups = 'drop') %>%
+  left_join(median_t_et_df %>% select(hydro_class, hydro_class_label, days_after_pulse), by=join_by(hydro_class, days_after_pulse))
+
+ggplot(median_sm_df, aes(days_after_pulse, med, color = hydro_class_label)) +
+  #geom_rect(aes(x = 0, width = 1, ymin = -Inf, ymax = Inf), inherit.aes = FALSE, fill='grey', alpha=.4) +
+  annotate("rect", xmin = -0.5, xmax = 0.5, ymin = -Inf, ymax = Inf,
+           fill = "grey", alpha = 0.6) +
+  geom_point() +
+  geom_line() + 
+  labs(
+    x = 'Days after pulse',
+    y = 'Soil moisture',
+    color = 'Ecosystem type'
+    #title = 'Rain pulse effects in mesic ecosystems'
+  )
+
+ggsave(here('plots/pulse_effect_sm_comparison.png'),
+       width = 6, height = 3, dpi = 300)
+
+```
+
+## Groupwise statistical comparison
+
+Mann Whitney U test to compare T/ET distributions across event classes (divided by ecosystem type)
+
+```{r}
+# get all pairwise class combos
+classes <- c("high SM & small pulse", "low SM & large pulse",
+          "high SM & large pulse", "low SM & small pulse")
+comparison_groups <- combn(classes, 2, simplify = FALSE)
+
+library(ggpubr)
+
+# visualize pairwise wilcox test
+viz_wilcox <- function(df=drydown_et_daytime_daily_hc, eco_class, val_col='T_ET', y_label = 'T/ET', file_path_suffix='', days_after=4) {
+  
+  data <- df %>%
+    filter(
+      hydro_class == eco_class,
+      days_after_pulse <= days_after)
+  
+  ggboxplot(data, 
+            x = 'class', y = val_col, color = 'class') +
+    #stat_compare_means(label.y = 500) + #label = 'p.format') + 
+    stat_compare_means(comparisons = comparison_groups) +
+    scale_color_manual(values = class_colors) +   
+    facet_wrap(~days_after_pulse, ncol = 3) +
+    labs(
+      x = element_blank(),
+      y = y_label,
+      color = element_blank(),
+      title = paste('Response differences in', eco_class, 'ecosystems')
+    ) +
+    theme(
+      axis.text.x=element_blank(),
+      axis.ticks.x=element_blank()
+    )
+  
+  path <- paste0('plots/mwu_by_class_', eco_class, '_', file_path_suffix, '.png')
+  ggsave(here(path), width = 9, height = 8, dpi = 300)
+}
+
+viz_wilcox(eco_class='dryland')
+viz_wilcox(eco_class='mesic')
+
+```
+
+compare response between mesic and dryland 
+(regardless of event class)
+
+```{r}
+
+
+for (day in seq(0, 4)) {
+
+  data <- drydown_et_daytime_daily_hc %>%
+    filter(days_after_pulse == day)
+  
+  boxplot(T_ET~hydro_class, data = data)
+  
+  print(day)
+  
+  mwu <- wilcox.test(T_ET~hydro_class, data = data, 
+            exact = FALSE, 
+            correct = FALSE, 
+            conf.int = TRUE)
+  
+  print(mwu)
+}
+
+# corresponding plot further below
+
+
+
+```
+
+# Null models
+
+to detect whether the observed T_ET changes are actually related to the SM changes
+
+for each site (that has high-coverage events), generate 100 synthetic time series with the same mean, variance, and first-lag autoregressive coefficient as the original timeseries
+
+first check if there is strong seasonality in T/ET
+
+```{r}
+
+# compute all daily means (for high data-coverage days)
+daily_daytime_et_hc_sites <- data_et_daytime %>%
+  filter(site %in% unique(drydown_events_hc$site)) %>%
+  group_by(site, date) %>%
+  summarise(
+    frac_non_missing = sum(!is.na(Tr)) / n(),
+    Tr = mean(Tr, na.rm=TRUE),
+    E = mean(E, na.rm=TRUE),
+    .groups = 'drop'
+  ) %>%
+  mutate(
+    Tr = ifelse(frac_non_missing < non_missing_threshold, NA_real_, Tr),
+    E = ifelse(frac_non_missing < non_missing_threshold, NA_real_, E),
+    ET = Tr + E,
+    T_ET = Tr / ET
+    ) %>%
+  group_by(site) %>%
+  arrange(date) %>%
+  complete(date = seq(min(date), max(date), by = "day")) %>%
+  ungroup()
+
+ggplot(daily_daytime_et_hc_sites, aes(date, T_ET)) +
+  geom_point(size=0.2, alpha=.6) +
+  facet_wrap(~site)
+
+```
+--> yes, very clearly
+
+therefore, first extract the seasonal component (as rolling mean seasonal cycle), then create synthetic residuals, then add those back together
+
+```{r}
+library(zoo)
+
+data <- daily_daytime_et_hc_sites %>%
+  filter(site == 'DSNY') %>%
+  mutate(doy = yday(date)) %>%
+  group_by(doy) %>%
+  mutate(msc = mean(T_ET, na.rm=TRUE)) %>%
+  ungroup() %>%
+  arrange(date) %>%
+  mutate(
+    msc_smooth = rollmean(msc, 42, align = 'center', fill = NA),
+    resid = T_ET - msc_smooth)
+  
+ggplot(data, aes(date, T_ET)) +
+  geom_line() +
+  geom_line(aes(y = msc_smooth), color = 'green') #+
+  #geom_line(aes(y = msc_t_et), color = 'blue', linetype = 'dashed')  
+
+ggplot(data, aes(date, resid)) +
+  geom_line() 
+
+# extract coefficients
+x_mean <- mean(data$resid, na.rm = TRUE)
+x_var <- var(data$resid, na.rm = TRUE)
+x_phi <- unname(coef(arima(data$resid, order = c(1, 0, 0), include.mean = FALSE))["ar1"])
+
+# simulate
+sim <- arima.sim(
+  model = list(ar = x_phi),
+  n = nrow(data),
+  sd = sqrt(x_var)
+  ) + x_mean
+
+data <- data %>%
+  mutate(
+    sim = as.numeric(sim),
+    synth = msc_smooth + sim
+  )
+
+ggplot(data, aes(date, resid)) + 
+  geom_line(aes(y=sim)) +
+  geom_point(color='red')
+
+ggplot(data, aes(date, T_ET)) + 
+  geom_line(aes(y=synth)) +
+  geom_point(color='red')
+```
+--> synthetic data has some values outside the 0-1 range
+
+Let's therefore work on a transformed (logit) scale
+
+```{r}
+
+data <- daily_daytime_et_hc_sites %>%
+  filter(site == 'BART') %>%
+  arrange(date) %>%
+  complete(date = seq(min(date), max(date), by = "day")) %>%
+  mutate(doy = yday(date),
+         logit = qlogis(T_ET)) %>%
+  group_by(doy) %>%
+  mutate(msc = mean(logit, na.rm=TRUE)) %>%
+  ungroup() %>%
+  arrange(date) %>%
+  mutate(
+    msc_smooth = rollmean(msc,43, align = 'center', fill = NA)) %>%
+  # fill msc_smooth gaps
+  group_by(doy) %>%
+  mutate(msc_smooth = ifelse(is.na(msc_smooth), mean(msc_smooth, is.na=TRUE), msc_smooth)) %>%
+  ungroup() %>%
+  mutate(resid = logit - msc_smooth)
+  
+ggplot(data, aes(date, logit)) +
+  geom_line() +
+  geom_line(aes(y = msc_smooth), color = 'green') #+
+  #geom_line(aes(y = msc_t_et), color = 'blue', linetype = 'dashed')  
+
+# extract coefficients
+x_mean <- mean(data$resid, na.rm = TRUE)
+x_var <- var(data$resid, na.rm = TRUE)
+x_phi <- unname(coef(arima(data$resid, order = c(1, 0, 0), include.mean = FALSE))["ar1"])
+
+# simulate
+sim <- arima.sim(
+  model = list(ar = x_phi),
+  n = nrow(data),
+  sd = sqrt(x_var)
+  ) + x_mean
+
+data <- data %>%
+  mutate(
+    sim_logit = as.numeric(sim),
+    synth = plogis(msc_smooth + sim),
+    msc_smooth_orig = plogis(msc_smooth)
+  )
+
+ggplot(data, aes(date, resid)) + 
+  geom_line(aes(y=sim_logit)) +
+  geom_point(color='red')
+
+ggplot(data, aes(date)) +
+  geom_line(aes(y = synth, color = "null model"), alpha=.7) +
+  geom_line(aes(y = msc_smooth_orig, color = "MSC"), alpha=.7) +
+  geom_point(aes(y = T_ET, color = "observed"), alpha=.7) +
+  scale_color_manual(
+    name = NULL,
+    values = c("null model" = "black", "observed" = "red", "MSC" = "green")
+  ) +
+  labs(
+    y = 'T/ET',
+    x = element_blank()
+  ) +
+  #ylim(0,1) +
+  theme(
+    legend.position = "inside",
+    legend.position.inside = c(0.02, 0.02),
+    legend.justification = c(0, 0),
+    axis.text=element_text(size=10), 
+    legend.text = element_text(size=15)
+    )
+
+ggsave(here('plots/null_model_example.png'), height = 3, width = 8, dpi = 300)
+
+```
+
+That looks good. Let's scale it up to every site (and more replicates)
+
+```{r}
+
+n_reps <- 100
+
+results_list <- list()   # will hold one tibble per (site, rep)
+
+for (site_name in unique(drydown_events_hc$site)) {
+  
+  # transform to logit space and extract seasonal component via smoothed mean seasonal cycle
+  data <- daily_daytime_et_hc_sites %>%
+    filter(site == site_name) %>%
+    arrange(date) %>%
+    complete(date = seq(min(date), max(date), by = "day")) %>%
+    mutate(doy = yday(date),
+           logit = qlogis(T_ET)) %>% # transform to logit
+    group_by(doy) %>%
+    mutate(msc = mean(logit, na.rm=TRUE)) %>%
+    ungroup() %>%
+    arrange(date) %>%
+    mutate(
+      msc_smooth = rollmean(msc,43, align = 'center', fill = NA)) %>%
+    # fill msc_smooth gaps
+    group_by(doy) %>%
+    mutate(msc_smooth = ifelse(is.na(msc_smooth), mean(msc_smooth, is.na=TRUE), msc_smooth)) %>%
+    ungroup() %>%
+    mutate(resid = logit - msc_smooth)
+    
+  # extract coefficients
+  mu <- mean(data$resid, na.rm = TRUE)
+  var <- var(data$resid, na.rm = TRUE)
+  phi <- unname(coef(arima(data$resid, order = c(1, 0, 0), include.mean = FALSE))["ar1"])
+  
+  for (i in seq(n_reps)) {
+    
+    # simulate
+    sim <- arima.sim(
+      model = list(ar = phi),
+      n = nrow(data),
+      sd = sqrt(var)
+      ) + mu
+  
+    data <- data %>%
+      mutate(
+        rep = i,
+        sim_logit = as.numeric(sim),
+        synth = plogis(msc_smooth + sim) # add to seasonal component, then transform sum back to natural scale
+      )
+    
+    # extract data for drydowns
+    data_drydown <- data %>%
+      inner_join(
+        drydown_et_daytime_daily_hc %>% filter(between(days_after_pulse, -1, 4)) %>% select(site, event_id, date, days_after_pulse), 
+        by = join_by(site, date)) %>%
+      select(event_id, days_after_pulse, rep, synth)
+    
+    results_list[[length(results_list) + 1]] <- data_drydown
+  }
+}
+
+synth_df <- bind_rows(results_list) 
+
+# add some auxiliary columns
+synth_df <- synth_df %>%
+  mutate(type='synth') %>%
+  rename(T_ET = synth) %>%
+  left_join(
+    drydown_et_daytime_daily_hc %>% distinct(event_id, class, hydro_class),
+    by='event_id'
+  )
+
+  
+```
+
+```{r}
+# get relevant observed data
+obs_df <- drydown_et_daytime_daily_hc %>%
+  select(event_id, days_after_pulse, T_ET, class, hydro_class) %>%
+  filter(between(days_after_pulse, -1, 4)) %>%
+  mutate(type = 'obs')
+
+null_comp_df <- bind_rows(obs_df, synth_df)
+
+# first compare across event classes within each hydro class
+p1 <- ggboxplot(null_comp_df %>% filter(hydro_class == 'mesic'), 
+          x = 'type', y = 'T_ET', color = 'type') +
+    #geom_hline(yintercept = 0, linetype = 'dashed') +
+    #stat_compare_means(label.y = 500) + #label = 'p.format') + 
+    stat_compare_means(label = 'p.format', label.y = 0.55) +
+    # scale_color_manual(values = class_colors) +   
+    facet_wrap(~days_after_pulse, ncol = 6) +
+    labs(
+      x = element_blank(),
+      color = element_blank(),
+      y = paste0('T/ET'),
+      title = 'mesic'#'Comparison to null model (mesic ecosystems)'
+    ) +
+     guides(fill = guide_legend(ncol = 1)) +
+    theme(
+      axis.text.x=element_blank(),
+      axis.ticks.x=element_blank())
+
+p2 <- ggboxplot(null_comp_df %>% filter(hydro_class == 'dryland'), 
+          x = 'type', y = 'T_ET', color = 'type') +
+    #geom_hline(yintercept = 0, linetype = 'dashed') +
+    #stat_compare_means(label.y = 500) + #label = 'p.format') + 
+    stat_compare_means(label = 'p.format', label.y = 0.25) +
+    # scale_color_manual(values = class_colors) +   
+    facet_wrap(~days_after_pulse, ncol = 6) +
+    labs(
+      x = element_blank(),
+      y = paste0('T/ET'),
+      color = element_blank(),
+      title = 'dryland' #'Comparison to null model (dryland ecosystems)'
+    ) +
+   guides(fill = guide_legend(ncol = 1)) +
+  theme(
+      axis.text.x=element_blank(),
+      axis.ticks.x=element_blank())
+
+wrap_plots(p1, p2, ncol = 1, guides = 'collect')
+
+ggsave(here('plots/null_model_comp.png'), height = 5, width = 8.5, dpi = 300)
+
+
+```
+
+--> no significant difference for mesic (perhaps because range across events too large), for dryland only on days 1 to 4
+
+we are hoping for no difference on day -1 actually (because there, the rain pulse has not had an effect yet)
+
+```{r}
+
+plot_null_comp <- function(hydro, event_class) {
+  
+  ggboxplot(null_comp_df %>% filter(hydro_class == hydro, class == event_class), 
+            x = 'type', y = 'T_ET', color = 'type') +
+    #geom_hline(yintercept = 0, linetype = 'dashed') +
+    #stat_compare_means(label.y = 500) + #label = 'p.format') + 
+    stat_compare_means() +
+    # scale_color_manual(values = class_colors) +   
+    facet_wrap(~days_after_pulse, ncol = 5) +
+    labs(
+      x = element_blank(),
+      y = paste0('T/ET per drydown day'),
+      title = paste0('Comparison to null model (', hydro, ' ecosystems, ', event_class, ' events)')
+    ) +
+    theme(
+      axis.text.x=element_blank(),
+      axis.ticks.x=element_blank())
+}
+
+plot_null_comp('mesic', "low SM & large pulse")
+plot_null_comp('mesic', "high SM & large pulse")
+```
+
+--> still nothing
+
+```{r}
+plot_null_comp('dryland', "low SM & large pulse")
+plot_null_comp('dryland', "high SM & large pulse")
+```
+
+
+# Different metric
+
+I feel like the analyses and tests so far reflect more a comparison of the overall SM or T/ET level rather than the change it induced. Let's try to repeat it, but instead of the day-by-day difference as implemented by Feldman (which is not super intuitive), let's use the absolute and/or relative difference compared to the before-pulse (-1 day) T/ET
+
+```{r}
+null_comp_df <- null_comp_df %>%
+  group_by(event_id, type, rep) %>%
+  mutate(
+    change_abs = T_ET - T_ET[days_after_pulse == -1],
+    change_rel = (T_ET - T_ET[days_after_pulse == -1]) / T_ET[days_after_pulse == -1] * 100) %>%
+  ungroup() 
+```
+
+
+
+
+## Soil moisture relationship
+
+add soil moisture info
+
+```{r}
+df_ext <- null_comp_df %>%
+  filter(type == 'obs') %>%
+  left_join(drydown_et_daytime_daily_hc %>% select(event_id, days_after_pulse, SM_mean), by=join_by(event_id, days_after_pulse)) %>%
+  group_by(event_id) %>%
+  mutate(
+    sm_change_abs = SM_mean - SM_mean[days_after_pulse == -1],
+    sm_change_rel = (SM_mean - SM_mean[days_after_pulse == -1]) / SM_mean[days_after_pulse == -1] * 100) %>%
+  ungroup() %>%
+  filter(days_after_pulse != -1)
+  
+ggplot(df_ext %>% filter(hydro_class=='mesic'), 
+       aes(sm_change_abs, change_abs, color = class)) +
+  geom_point(alpha=.6) +
+  geom_smooth(method=lm, se=FALSE) +
+  scale_color_manual(values = class_colors) +
+  facet_wrap(~days_after_pulse)
+
+ggplot(df_ext %>% filter(hydro_class=='dryland'), 
+       aes(sm_change_abs, change_abs, color = class)) +
+  geom_point(alpha=.6) +
+  geom_smooth(method=lm, se=FALSE) +
+  scale_color_manual(values = class_colors) +
+  facet_wrap(~days_after_pulse)
+
+ggplot(df_ext %>% filter(hydro_class=='mesic'), 
+       aes(sm_change_abs, change_rel, color = class)) +
+  geom_point(alpha=.6) +
+  geom_smooth(method=lm, se=FALSE) +
+  scale_color_manual(values = class_colors) +
+  facet_wrap(~days_after_pulse)
+
+ggplot(df_ext %>% filter(hydro_class=='dryland'), 
+       aes(sm_change_abs, change_rel, color = class)) +
+  geom_point(alpha=.6) +
+  geom_smooth(method=lm, se=FALSE) +
+  scale_color_manual(values = class_colors) +
+  facet_wrap(~days_after_pulse)
+
+ggplot(df_ext %>% filter(hydro_class=='mesic'), 
+       aes(sm_change_rel, change_rel, color = class)) +
+  geom_point(alpha=.6) +
+  geom_smooth(method=lm, se=FALSE) +
+  scale_color_manual(values = class_colors) +
+  facet_wrap(~days_after_pulse)
+
+ggplot(df_ext %>% filter(hydro_class=='dryland'), 
+       aes(sm_change_rel, change_rel, color = class)) +
+  geom_point(alpha=.6) +
+  geom_smooth(method=lm, se=FALSE) +
+  scale_color_manual(values = class_colors) +
+  facet_wrap(~days_after_pulse)
+```
+
+Okay no clear relationship with the soil moisture values for mesic ecosystems (probably because not water-limited), but looks like positive ones for dryland (but too few observations)
+
+## Group comparisons
+
+first compare between mesic and dryland
+
+```{r}
+p1 <- ggplot(df_ext, aes(hydro_class, change_abs, color=hydro_class)) +
+  geom_boxplot() + 
+  facet_wrap(~days_after_pulse, nrow=1) +
+  labs(
+    color='Ecosystem type',
+    y = 'Absolute T/ET change',
+    x = element_blank()
+  )
+p2 <- ggplot(df_ext, aes(hydro_class, change_rel, color=hydro_class)) +
+  geom_boxplot() + 
+  facet_wrap(~days_after_pulse, nrow=1) +
+  labs(
+    color='Ecosystem type',
+    y = 'Relative T/ET change [%]',
+    x = element_blank()
+  )
+p1 / p2
+
+```
+
+### Mann Whitney U tests
+
+```{r}
+
+for (i in seq(0, 4)) {
+  
+  print(paste(i, 'days after drydown:\n'))
+  
+  print('absolute')
+  mwu <- wilcox.test(change_abs~hydro_class, 
+                     data = df_ext, 
+                     exact = FALSE)
+  print(mwu)
+  
+  print('relative')
+  mwu <- wilcox.test(change_rel~hydro_class, 
+                     data = df_ext, 
+                     exact = FALSE)
+  print(mwu)
+}
+
+```
+
+All very clearly significantly different.
+
+```{r}
+ggboxplot(df_ext, x = 'hydro_class', y = 'change_rel', color = 'hydro_class') +
+    #stat_compare_means(label.y = 500) + #label = 'p.format') + 
+    geom_hline(yintercept = 0, linetype = 'dashed') +
+    stat_compare_means(label.y = 40, label = 'p.format') +
+    #scale_color_manual(values = class_colors) +   
+    facet_wrap(~days_after_pulse, ncol = 1) +
+    ylim(-50, 70) +
+    labs(
+      x = element_blank(),
+      y = 'T/ET relative change [%]',
+      color = element_blank(),
+      #title = paste('Response differences in', eco_class, 'ecosystems')
+    ) +
+    theme(
+      axis.text.x=element_blank(),
+      axis.ticks.x=element_blank()
+    )
+
+ggsave(here('plots/mwu_hydro.png'), width = 2, height = 8, dpi = 300)
+```
+
+
+### Median timeseries plot (just hydro)
+
+```{r}
+
+# get the median value for each hydro class
+median_change_df <- df_ext %>%
+  group_by(hydro_class, days_after_pulse) %>%
+  summarise(
+    med_abs = median(change_abs), 
+    med_rel = median(change_rel),
+    .groups = 'drop') 
+
+# events per hydro class
+median_change_df <- drydown_et_daytime_daily_hc %>%
+  distinct(event_id, hydro_class) %>%
+  group_by(hydro_class) %>%
+  summarise(n = n(), .groups = 'drop') %>%
+  right_join(median_change_df, by = 'hydro_class') %>%
+  mutate(hydro_class_label = paste0(hydro_class, "\n(", n, " events)"))
+
+p1 <- ggplot(median_change_df, aes(days_after_pulse, med_abs, color = hydro_class_label)) +
+  # geom_rect(aes(x = 0, width = 1, ymin = -Inf, ymax = Inf), inherit.aes = FALSE, fill='grey', alpha=.4) +
+  annotate("rect", xmin = -0.5, xmax = 0.5, ymin = -Inf, ymax = Inf,
+           fill = "grey", alpha = 0.6) +
+  geom_point() +
+  geom_line() + 
+  labs(
+    x = element_blank(),
+    y = 'T/ET absolute change',
+    color = 'Ecosystem type'
+    #title = 'Rain pulse effects in mesic ecosystems'
+  )
+
+p2 <- ggplot(median_change_df, aes(days_after_pulse, med_rel, color = hydro_class_label)) +
+  # geom_rect(aes(x = 0, width = 1, ymin = -Inf, ymax = Inf), inherit.aes = FALSE, fill='grey', alpha=.4) +
+  annotate("rect", xmin = -0.5, xmax = 0.5, ymin = -Inf, ymax = Inf,
+           fill = "grey", alpha = 0.6) +
+  geom_point() +
+  geom_line() + 
+  labs(
+    x = 'Days after pulse',
+    y = 'T/ET relative change [%]',
+    color = 'Ecosystem type'
+    #title = 'Rain pulse effects in mesic ecosystems'
+  )
+
+wrap_plots(p1, p2, ncol=1, guides = 'collect')
+
+ggsave(here('plots/pulse_effect_change_comparison.png'), height = 4, width = 7, dpi = 300)
+
+```
+
+### By event type
+
+```{r}
+
+viz_wilcox(df=df_ext, eco_class='mesic', val_col='change_abs', y_label = 'T/ET absolute change', file_path_suffix='abs', days_after=4) 
+
+viz_wilcox(df=df_ext, eco_class='dryland', val_col='change_abs', y_label = 'T/ET absolute change', file_path_suffix='abs', days_after=4) 
+
+viz_wilcox(df=df_ext, eco_class='mesic', val_col='change_rel', y_label = 'T/ET relative change [%]', file_path_suffix='rel', days_after=4) 
+
+viz_wilcox(df=df_ext, eco_class='dryland', val_col='change_rel', y_label = 'T/ET relative change [%]', file_path_suffix='rel', days_after=4) 
+
+```
+
+For mesic absolute, only significant difference is on day 3 between the two high pulse classes (low vs. high SM). Same for relative change.
+
+For dryland abs, only high/low SM high pulse as well as low SM high/low pulse.
+
+```{r}
+plot_pulse_response(df_ext, 'dryland', var = "change_abs", ylab = "T/ET absolute change",
+                    day_range = c(0, 4)) +
+  geom_hline(yintercept = 0, linetype = 'dashed', alpha=.5)
+ggsave(here('plots/pulse_effect_dryland_abs.png'),
+       width = 6, height = 3, dpi = 300)
+
+plot_pulse_response(df_ext, 'mesic', var = "change_abs", ylab = "T/ET absolute change",
+                    day_range = c(0, 4)) +
+  geom_hline(yintercept = 0, linetype = 'dashed', alpha=.5)
+ggsave(here('plots/pulse_effect_mesic_abs.png'),
+       width = 6, height = 3, dpi = 300)
+
+plot_pulse_response(df_ext, 'dryland', var = "change_rel", ylab = "T/ET relative change [%]",
+                    day_range = c(0, 4), v_just = 4.9) +
+  geom_hline(yintercept = 0, linetype = 'dashed', alpha=.5)
+ggsave(here('plots/pulse_effect_dryland_rel.png'),
+       width = 6, height = 3, dpi = 300)
+
+plot_pulse_response(df_ext, 'mesic', var = "change_rel", ylab = "T/ET relative change [%]",
+                    day_range = c(0, 4)) +
+  geom_hline(yintercept = 0, linetype = 'dashed', alpha=.5)
+ggsave(here('plots/pulse_effect_mesic_rel.png'),
+       width = 6, height = 3, dpi = 300)
+```
+
+## Positive/negative/constant response
+
+determine site-specific tolerance
+
+```{r}
+daily_daytime_et_hc_sites %>%
+  group_by(site) %>%
+  arrange(date) %>%
+  complete(date = seq(min(date), max(date), by = "day")) %>%
+  mutate(T_ET_change_rel = (T_ET - lag(T_ET)) / lag(T_ET) * 100 ) %>%
+  ungroup() %>%
+  left_join(mean_annual_precips %>% select(site, hydro_class), by = 'site') %>%
+  group_by(hydro_class) %>%
+  summarise(
+    med = median(T_ET_change_rel, na.rm = TRUE),
+    std = sd(T_ET_change_rel, na.rm = TRUE),
+    lower_10 = quantile(T_ET_change_rel, 0.1, na.rm=TRUE),
+    upper_90 = quantile(T_ET_change_rel, 0.9, na.rm=TRUE),
+    .groups = 'drop')
+
+df_ext %>%
+  group_by(hydro_class) %>%
+  summarise(
+    lower_40 = quantile(change_rel, 0.45, na.rm=TRUE),
+    upper_60 = quantile(change_rel, 0.55, na.rm=TRUE),
+    .groups = 'drop'
+  )
+
+```
+
+--> that would rule out all basically all responses
+
+```{r}
+
+max_tolerance_perc <- 2.5
+
+ggplot(df_ext, aes(change_rel)) +
+  geom_histogram(binwidth = 1) +
+  geom_vline(xintercept = c(-max_tolerance_perc,max_tolerance_perc), color='red') +
+  facet_wrap(~hydro_class, ncol=1, scales='fixed')
+
+df_ext <- df_ext %>%
+  mutate(response_cat = case_when(
+    change_rel > max_tolerance_perc ~ 'positive',
+    change_rel < (- max_tolerance_perc) ~ 'negative',
+    .default = 'no response\n(< |2.5| %)'
+  ))
+
+cat_colors <- c(
+  "positive" = "steelblue", 
+  "negative" = "indianred",  
+  "no response\n(< |2.5| %)"  = "grey20"
+  )
+
+df_ext_high_pulse <- df_ext %>%
+  filter(class %in% c('high SM & large pulse', 'low SM & large pulse'))
+
+ggplot(df_ext, aes(hydro_class, fill = response_cat)) +
+  geom_bar(position='fill') +
+  scale_fill_manual(values=cat_colors) +
+  scale_y_continuous(labels = scales::percent, breaks = seq(0,1,0.2)) +
+  #geom_text(aes(label = )) +
+  labs(
+    fill = element_blank(),
+    x = element_blank(),
+    y = element_blank()# '% of responses'
+  ) #+
+  #facet_wrap(~days_after_pulse, nrow=1)
+
+ggsave(here('plots/response_category.png'),
+       width = 4, height = 2.5, dpi = 300)
+  
+```
+
+By event class
+
+```{r}
+
+df_ext_high_pulse_d0 <- df_ext_high_pulse %>%
+  filter(days_after_pulse == 0)
+
+df_ext_high_pulse_d3 <- df_ext_high_pulse %>%
+  filter(days_after_pulse == 3)
+
+df_ext_high_pulse_d03 <- df_ext_high_pulse %>%
+  filter(days_after_pulse %in% c(0,3))
+
+ggplot(df_ext_high_pulse_d03, aes(factor(days_after_pulse), fill = response_cat)) +
+  geom_bar(position='fill') +
+  scale_fill_manual(values=cat_colors) +
+  scale_y_continuous(labels = scales::percent, breaks = seq(0,1,0.2)) +
+  #geom_text(aes(label = )) +
+  labs(
+    fill = element_blank(),
+    x = 'days after pulse',
+    y = element_blank()# '% of responses'
+  ) +
+  facet_grid(hydro_class ~ class)
+
+ggsave(here('plots/response_category_by_class.png'),
+       width = 6, height = 5, dpi = 300)
+
+p1 <- ggplot(df_ext_high_pulse_d0, aes(hydro_class, fill = response_cat)) +
+  geom_bar(position='fill') +
+  scale_fill_manual(values=cat_colors) +
+  scale_y_continuous(labels = scales::percent, breaks = seq(0,1,0.2)) +
+  #geom_text(aes(label = )) +
+  labs(
+    fill = element_blank(),
+    title = '0 days after pulse',
+    x = element_blank(),
+    y = element_blank()# '% of responses'
+  ) +
+  facet_wrap(~class, nrow=1)
+
+p2 <- ggplot(df_ext_high_pulse_d3, aes(hydro_class, fill = response_cat)) +
+  geom_bar(position='fill') +
+  scale_fill_manual(values=cat_colors) +
+  scale_y_continuous(labels = scales::percent, breaks = seq(0,1,0.2)) +
+  #geom_text(aes(label = )) +
+  labs(
+    fill = element_blank(),
+    x = element_blank(),
+    title = '3 days after pulse',
+    y = element_blank()# '% of responses'
+  ) +
+  facet_wrap(~class, nrow=1)
+
+wrap_plots(p1, p2, ncol=1, guides='collect')
+
+
+```
+
+
+## How long does it take soil moisture to get back to pre-pulse levels?
+
+```{r}
+sm_back_df <- drydown_et_daytime_daily_hc %>%
+  group_by(event_id) %>%
+  mutate(below_ref_sm = ifelse(
+    SM_mean <= SM_mean[days_after_pulse == -1],
+    days_after_pulse,
+    NA_integer_)) %>%
+  filter(days_after_pulse != -1) %>%
+  #mutate(below_ref_sm = ifelse(is.na(below_ref_sm), 0, below_ref_sm)) %>%
+  summarise(
+    day_sm_back = min(below_ref_sm, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  mutate(day_sm_back = ifelse(is.infinite(day_sm_back), 99, day_sm_back))
+
+ggplot(sm_back_df, aes(day_sm_back)) +
+  geom_histogram(binwidth = 1)
+```
+by category:
+
+```{r}
+
+sm_back_df <- sm_back_df %>%
+  left_join(drydown_et_daytime_daily_hc %>% distinct(event_id, hydro_class, class),
+            by = 'event_id')
+
+ggplot(sm_back_df, aes(day_sm_back, color=class, group = class)) +
+  scale_color_manual(values=class_colors) +
+  geom_density() +
+  #geom_histogram(binwidth = 1) +
+  facet_wrap(~ hydro_class, ncol=1)
+
+ggplot(sm_back_df, aes(x=day_sm_back, color=class)) +
+  stat_function(fun=pnorm, aes(group = class)) +
+  scale_color_manual(values=class_colors) +
+  #geom_density() +
+  #geom_histogram(binwidth = 1) +
+  facet_wrap(~ hydro_class, ncol=1)
+```
+
+### Null models
+
+```{r}
+
+null_comp_df
+
+ggboxplot(null_comp_df %>% filter(hydro_class == 'mesic'), 
+          x = 'type', y = 'change_rel', color = 'type') +
+  geom_hline(yintercept = 0, linetype = 'dashed') +
+  ylim(-50, 50) +
+  stat_compare_means(label.y = 35, label = 'p.format') +
+  facet_grid(class ~ days_after_pulse)
+  
+ggboxplot(null_comp_df %>% filter(hydro_class == 'dryland'), 
+          x = 'type', y = 'change_rel', color = 'type') +
+  geom_hline(yintercept = 0, linetype = 'dashed') +
+  ylim(-50, 50) +
+  stat_compare_means(label.y = 35, label = 'p.format') +
+  facet_grid(class ~ days_after_pulse)
+
+```
+
+Oh well... 
+
+Let's make a nice table with the actual test statistics
+
+```{r}
+
+```
+
+# Map
+
+```{r}
+map_df <- drydown_events_hc %>%
+  group_by(site) %>%
+  summarise(total_events_hc = n(), .groups = 'drop') %>%
+  left_join(mean_annual_precips %>% select(site, hydro_class), by = 'site') %>%
+  left_join(site_info %>% select(site_id, longitude, latitude), by = join_by(site == site_id)) %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs=4326)
+
+sum(map_df$total_events_hc)
+
+# get US borders
+library(rnaturalearth)
+# national outline; use scale = "large" for more detail (needs rnaturalearthdata)
+us <- ne_countries(country = "United States of America",
+                   scale = "medium", returnclass = "sf")
+# match the CRS of your data
+us <- st_transform(us, st_crs(map_df))
+# zoom to your data instead of the whole country (incl. Alaska/Hawaii/territories)
+bb <- st_bbox(map_df)
+  
+ggplot(map_df) + 
+  geom_sf(data = us, fill = "lightgrey", color = "grey40", linewidth = 0.3) +
+  #geom_sf(aes(shape=hydro_class), color='white', size=3.3) +
+  geom_sf(aes(color=total_events_hc, shape=hydro_class), fill=NA, size=3, alpha=.9) +
+  scale_color_continuous(palette = 'viridis') +
+  coord_sf(xlim = bb[c("xmin", "xmax")], ylim = bb[c("ymin", "ymax")]) +
+  theme_minimal() +
+  labs(
+    shape = 'ecosystem type',
+    color = 'drydown events'
+  )
+
+ggsave(here('plots/map_hc_drydowns.png'),
+       width = 6, height = 3, dpi = 300)
+```
+
+```{r}
+# 1. Tag each site by region (assumes POINT geometry in lon/lat)
+xy <- st_coordinates(map_df)
+map_df <- map_df |>
+  mutate(region = case_when(
+    xy[, "X"] < -130 & xy[, "Y"] > 50 ~ "Alaska",
+    xy[, "X"] > -70  & xy[, "Y"] < 20 ~ "Puerto Rico",
+    TRUE                              ~ "CONUS"
+  ))
+
+map_df <- map_df %>% 
+  group_by(hydro_class) %>%
+  mutate(hydro_class_label = paste0(hydro_class, ' (N=', n(),')')) %>%
+  ungroup()
+
+# 2. Shared scale settings, so all panels encode the same thing
+col_lim   <- range(map_df$total_events_hc, na.rm = TRUE)
+shape_lim <- levels(factor(map_df$hydro_class_label))
+
+# 3. Puerto Rico is a separate entry in Natural Earth, so it needs its own polygon
+pr <- ne_countries(country = "Puerto Rico", scale = "medium", returnclass = "sf") |>
+  st_transform(st_crs(map_df))
+
+# 4. One plotting function for all panels
+make_map <- function(dat, bg, xlim, ylim) {
+  ggplot(dat) +
+    geom_sf(data = bg, fill = "lightgrey", color = "grey40", linewidth = 0.3) +
+    geom_sf(aes(color = total_events_hc, shape = hydro_class_label), size = 3, alpha = .75) +
+    scale_color_continuous(palette = "viridis", limits = col_lim) +
+    scale_shape_discrete(limits = shape_lim) +
+    coord_sf(xlim = xlim, ylim = ylim, expand = FALSE) +
+    labs(shape = "ecosystem type", color = "drydown events")
+}
+
+p_main <- make_map(filter(map_df, region == "CONUS"), us,
+                   xlim = c(-125, -66.5), ylim = c(24.5, 49.5)) +
+  theme_void()
+
+inset_theme <- theme_void() +
+  theme(legend.position = "none",
+        panel.background = element_rect(fill = "white", color = "grey30"))
+
+p_ak <- make_map(filter(map_df, region == "Alaska"), us,
+                 xlim = c(-170, -130), ylim = c(51, 72)) + inset_theme
+
+p_pr <- make_map(filter(map_df, region == "Puerto Rico"), pr,
+                 xlim = c(-67.5, -65), ylim = c(17.7, 18.7)) + inset_theme
+
+# # 5. Combine; inset_element() takes npc coordinates (0-1) within the main panel
+# p_main +
+#   inset_element(p_ak, left = 0,   bottom = 0, right = .25, top = .3, align_to = "panel") +
+#   inset_element(p_pr, left = .78, bottom = 0, right = 1,   top = .2, align_to = "panel")
+
+p_main + (p_ak / p_pr) + plot_layout(widths = c(4, 1), guides = "collect") 
+
+ggsave(here('plots/map_hc_drydowns.png'),
+       width = 6, height = 3, dpi = 300)
+```
+
+```{r}
+drydown_events %>%
+  left_join(mean_annual_precips %>% select(site, hydro_class), by = 'site') %>%
+  group_by(class, hydro_class) %>%
+  summarise(
+    sm_ante_med = median(sm_ante),
+    sm_pulse_mag_med = median(sm_pulse),
+    .groups = 'drop')
+
+```
+
+

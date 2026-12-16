@@ -1,0 +1,165 @@
+---
+title: "Rain pulse effects on transpiration fraction in dryland vs. mesic ecosystems"
+subtitle: "Internship project report (Aug 25th – Oct 9th 2026)"
+author: "Nina Preußler"
+#date: "09-10-2026"
+format: 
+  pdf:
+    fig-pos: 'H'
+csl: apa_mod.csl
+bibliography: references.bib
+---
+
+# Background
+
+Climate change is not only changing total annual rainfall, but also how precipitation is distributed within a year. In many regions, the frequency of rainfall events is decreasing, while their intensity increases. This patterns has already been observed on more than 1/3 of global land and is projected to increase to 70% in the rest of the century [@feldman_plant_2024].
+
+This shift in the sub-seasonal distribution has implications for plant functioning. @feldman2024large found that multiple vegetation indicators---related to photosynthesis, growth, and greenness---were nearly as sensitive to the variability in rainfall distribution as to the total annual precipitation. 
+A large-scale review by @feldman_plant_2024 summarised the effects of fewer but larger rainfall events on plant productivity across observational and modeling studies. They found that the direction of the response was strongly related to the mean annual precipitation: Wetter ecosystems (> 500 mm y$^{-1}$) had a much larger fraction of negative responses while dryland ecosystems were more likely to benefit from less frequent but more intense rain events.
+
+Studies investigating the effect of rainfall distribution on plant processes related to water cycling are limited. @feldman2021patterns used satellite-based vegetation optical depth to assess the temporal dynamics and mechanisms behind plant water content after rain pulses. While in wetter ecosystems, plant water content closely follows the rise and fall in soil moisture (SM), the plant response in drylands both has a delayed peak and persists for longer. The authors explain this temporally lagged response with a slower rehydration given particularly low SM before the pulse (potentially due to hydraulic damage such as xylem embolism that the plant needs to recover from), as well as enhanced growth due to the pulse at dryland sites with higher SM levels. This slow recovery after especially dry conditions was also observed in a study in the Chihuahuan desert, where the transpiration response at the beginning of the wet reason was substantially delayed compared to the immediate increase in evaporation [@scott2006partitioning].
+
+However, to date no study has systematically evaluated the effect of rain pulse events on evapotranspiration (ET) components. The main challenge for this sort of study is obtaining reliable, long-term transpiration (T) data. Transpiration can be estimated from sap flux measurements, with SAPFLUXNET as the most comprehensive database [@Poyatos2021]. However, this data is limited to woody species and records are often not continuous. Another option is to partition eddy covariance (EC) data (which only measures ET). Commonly used approaches rely on the assumption that T is closely coupled to gross primary productivity [@nelson_ecosystem_2020]. However, evidence is increasing that this assumption does not always hold up, for example under extreme heat [@Krich2022; @Marchin2023]. An alternative are approaches that use the raw high-frequency data measured at flux towers and do not require gross primary productivity or water use efficiency as input. 
+
+In this project, I used a dataset by @zahn_observational_2024, which combines high-frequency partitioned transpiration data with corresponding soil moisture measurements across 47 sites in the United States, to investigate the effect of rain pulses and subsequent soil moisture drydowns on the transpiration fraction. Specifically, I aimed to address the following questions:
+
+- How does the timing and magnitude of the T/ET response to rain pulses differ between wet and dry ecosystems?
+
+- How do antecedent soil moisture and pulse magnitude affect this response?
+
+- Under which conditions are larger but fewer rain pulses beneficial for T/ET?
+
+# Methods
+
+In this project I investigated rain pulse effects on the transpiration fraction across the United States between 2019 and 2023. The spatial and temporal extent of the analysis was determined by the dataset by @zahn_observational_2024, which contains the half-hourly E and T estimates they derived  from eddy covariance measurements across the 47 flux towers operated by the National Ecological Observatory Network (NEON). The dataset also includes ancillary data at the half-hourly scale for each site provided by NEON, most importantly soil moisture and incoming solar radiation. 
+
+@zahn_observational_2024 provide E and T estimates for five different partitioning methods, but in this project I only used estimates derived via the Conditional Eddy Covariance (CEC) method. CEC divides the total ET measured at flux towers based on the ratio of updrafts from the soil to updrafts from the canopy (see @zahn_direct_2022 for a more detailed description). The updrafts are separated based on the assumption that those from the ground are enriched in both carbon and water---due to soil respiration and evaporation---while those from the canopy are enriched in water and depleted in carbon---due to transpiration and photosynthesis, respectively. 
+CEC was chosen over the other methods as it does not require input on the water use efficiency (which would introduce substantial uncertainty) and has by far the highest data coverage (other methods fail to produce solutions more frequently due to more assumptions). 
+
+The half-hourly data was filtered to only include daytime values, defined as incoming solar radiation > 10 W m$^{-2}$. T and E were then averaged to daily daytime means. 
+
+The metric used to assess ET dynamics in this study was the daily daytime transpiration fraction (T/ET). As a unitless variable (value between 0 and 1), T/ET is insensitive to the total amount of ET but instead indicates how it is partitioned between vegetation (T) and soil (E) sources, enabling a better comparison and aggregation across sites.
+A low T/ET could reflect an increase in evaporation (for example through increased water availability at the surface), a low vegetation coverage and/or the inability of the plants to access or use the available water (because water does not infiltrate sufficiently deep into root zone or due to hydraulic damage such as xylem embolism, respectively). 
+
+Pulse events were identified following the methodology of @feldman_landscape-scale_2021. The beginning of an event is marked by an increase in soil moisture of > 0.01 m$^3$ m$^{-3}$ compared to the previous day. Soil moisture is used rather than precipitation as the former allows a more direct assessment of how strongly an event could influence plant functioning. The SM pulse is followed by at least 4 days of drydown (continuous SM decreases), to avoid the distortion of responses due to new SM pulses. While the events identified at NEON sites had a mean drydown length of 5.95 with a maximum of 32, the analysis presented here only included the 4 days after the pulse, the minimum duration of all events.
+
+![Example of pulse-drydown events (dark grey sections).](plots/drydown_DSNY.png)
+
+T/ET responses to pulses were quantified by calculating the absolute and relative change of T/ET on the pulse and drydown days compared to the corresponding pre-pulse day:
+
+$$
+\text{change}_{\text{abs}} = (\frac{T}{ET})_t - (\frac{T}{ET})_{\text{pre}}
+$$
+
+$$
+\text{change}_{\text{rel}} = \frac{(\frac{T}{ET})_t - (\frac{T}{ET})_{\text{pre}}}{(\frac{T}{ET})_{\text{pre}}} \cdot 100\% 
+$$
+
+Using the change in the transpiration fraction minimizes the impact of a known limitation of CEC. It tends to overestimate T over dense canopies, since soil updrafts need to pass through the canopy, where they might become depleted in carbon and be attributed to T. However, under the assumption that the bias caused by this is constant, it would not distort trends in how T/ET changes compared to the pre-pulse reference and therefore not compromise the validity of the results.
+
+Events were classified based on antecedent soil moisture---SM on the day before the pulse---and the pulse magnitude---the change in SM from the pre-pulse day to the pulse day. For this purpose, the the median antecedent SM and pulse magnitude across events were determined for each site. Events were then classified as high SM if their antecedent SM was above the site-specific event median and as low SM if below the median, and analogous for small and large pulses. Furthermore, sites were classified as dryland if their mean annual precipitation (based on site metadata provided by @neonscienceFieldSite) was below 500 mm y$^{-1}$, and as mesic if it exceeded this threshold. 
+
+Initially, 943 drydown events were identified across NEON sites between 2019 and 2023. However, nearly 75% of these events were excluded from the analysis due to insufficient data coverage. Only "high-coverage" events that fulfilled the following conditions were included:
+
+- On each of the pre-pulse, the pulse, and the 4 drydown days, less than 30% of daytime T data was missing (gaps in T and E always coincide). This threshold was determined based on the missing data rate above which the daytime mean started to stabilize (see @fig-missing-rate in Appendix).
+- The site had at least 9 events in total. This criterion was chosen to ensure an adequate event classification (since the class depends on the site-specific median across events).
+- At least 3 events at the site fulfilled the prior two conditions (were classified as "high-coverage"). This criterion was again chosen to enhance representativeness of the data, since in this study setup, sites with more events have a larger influence on the results.
+
+
+![Median soil moisture across high-coverage events belonging to each category.](plots/pulse_effect_sm_comparison_by_class.png){#fig-sm width="500"}
+
+
+To test whether T/ET showed a significant response to soil moisture changes following rain pulses, null models were created separately for each site. These models simulate T/ET that fluctuates in the same range as the original data, but independently of soil moisture. 
+To ensure that all null model estimates would be within the range of 0 to 1, logit transformation was applied to the original T/ET time series. Next, the mean seasonal cycle (MSC) of T/ET was computed in this logit space by computing mean values per day of year. Since the dataset only spanned 5 years with occasional gaps, a 6-week centered rolling mean was applied to smooth the MSC. This smoothed MSC was substracted from the logit T/ET to obtain residuals, of which the mean, variance, and first-lag autoregressive coefficient were calculated. These three parameters were then used to simulate 100 synthetic residual time series, which were converted back to the original 0 to 1 scale after adding the MSC. The simulated T/ET values corresponding to the events (pulse day and 4 drydown days) were then extracted and their distribution was compared to the distribution of observed values on those days using a Mann-Whitney U test.
+
+![Example of null model.](plots/null_model_example.png)
+
+
+# Results and discussion
+
+237 drydown events were identified as suitable for this analysis (@fig-events). Of those, 40 events (16.9%) occurred at dryland sites, and the remaining 197 (83.1%) at mesic sites.
+
+![Overview of sites and drydown events included in the analysis (after filtering based on data availability criteria described in methods).](plots/map_hc_drydowns.png){#fig-events}
+
+The median across events was positive for both ecosystem types (@fig-hydro-comp). However, the magnitude of the T/ET response was substantially higher in drylands. This finding was supported by comparisons with the null models, in which only the dryland events had significantly elevated T/ET compared to the soil moisture-independent simulations (see @fig-null-mod in the appendix).
+
+For events in both dryland and mesic ecosystems, the median response peaked at the third day after the pulse.
+This behavior was expected for the dryland sites, where---analogous to plant water uptake described by @feldman2021patterns ---transpiration had a lagged response to rain pulses since the new water input can stimulate growth but plants might first have to recover from drought conditions, slowing down rehydration. 
+Mesic ecosystems are usually not water-limited, such that a rain pulse would neither lead to (slow) rehydration nor pulse-driven growth. What might still explain the observed delayed peak is further discussed below.
+
+However, a notable difference was that mesic sites returned to their pre-pulse state (change values around 0) on the 4th day after the pulse, the point at which soil moisture tended to have returned to or below pre-pulse levels as well (see @fig-sm). At dryland sites on the other hand, T/ET remained elevated even beyond this point (though it was not investigated here for how long). This observation could be consistent with pulse-related growth, where increased vegetation density would increase the total transpiration while evaporation decreases rapidly after the rain pulse.
+
+![Median T/ET response (compared to value on the day before the pulse).](plots/pulse_effect_change_comparison.png){#fig-hydro-comp}
+
+Antecedent soil moisture and pulse magnitude had distinct effects on the T/ET response (@fig-class-comp and @fig-response-cat). 
+
+At mesic sites, large pulses with high soil moisture had no substantial median effect (with individual events equally divided between positive and negative responses). This behavior is expected since these sites are likely energy-limited, such that additional water input would not increase transpiration rates. Therefore, it is surprising that for small pulses at high SM mesic sites, the average response was positive. However, mesic sites in general had no significant responses, so this finding needs to be viewed with caution anyway.
+
+Large pulses on low soil moisture at mesic sites lead to a positive median response that peaked 2-3 days after the pulse, seen also in the increasing fraction of positive individual responses from day 0 to 3. This pattern can likely not (only) be explained by slow rehydration due to drought recovery, since the SM levels should still be moderately high (at the lower end of mesic sites). Instead, this delayed response might be linked to pulse-induced growth. This would imply that the site had temporarily shifted into water limitation so there would be potential for growth once new water was supplied.
+
+
+::: {#fig-class-comp layout-ncol=1}
+
+![](plots/pulse_effect_mesic_rel.png)
+
+![](plots/pulse_effect_dryland_rel.png)
+
+Median T/ET response based on event characteristics (antecedent soil moisture and soil moisture pulse magnitude)
+:::
+
+The strongest positive response to large pulses was detected at dryland sites when there was high antecedent soil moisture, with a median T/ET increase of 12.8% on the third day after the pulse. Just as the low SM mesic events, the delayed T/ET under these conditions is likely caused by enhanced growth. Antecedent soil moisture levels in most cases would still be moderately high, not low enough to cause a substantial delay in the water uptake. 
+
+This slow rehydration due to hydraulic recovery is instead the more probable mechanism to explain the response to large pulses under low SM. The initial response is negative, likely due to the fact that evaporation increases immediately after the pulse and remains elevated for only 1-2 days while transpiration activity takes longer to respond [@scott2006partitioning].
+It is again not clear why small pulses at this soil moisture level lead to a substantially different response.
+
+However, all results for dryland events need to be interpreted with caution due to the very low sample size.
+
+
+![Categorization of individual (per-event) T/ET responses (relative change compared to pre-pulse day) on pulse day (0) and 3 days after. No response classified based on fixed threshold across all events.](plots/response_category_by_class.png){#fig-response-cat}
+
+
+Fewer, larger rain events would primarily correspond to a shift from "high SM & small pulse" to the "low SM & large pulse" category. As such, median T/ET responses to pulses in mesic ecosystems would be slightly lower but still positive, opposed to no median response given high SM and large pulses. However, this immediate positive response during the event days is likely not able to compensate for the loss of latent heat across the year once a previously energy-limited system shifts to water limitation due to declining SM between events.
+A future study could explore how fewer but larger events are affecting total annual T and ET, 
+which is especially relevant as water limitation is increasing across many ecosystems [@Denissen2024].
+
+As for dryland ecosystems, while fewer, larger pulses would lead to initial negative responses, after a lag of 3 days, the magnitude of the positive response is noticeably higher compared to many small events (median approx. 12% instead of 7.5%). But again, this study only investigated the trends in the relative change of T/ET. It is unclear if this momentarily larger response compensates for, exceeds, or is surpassed by how changing rainfall patterns affect the baseline T and ET rates between events.
+
+# Conclusions and next steps
+
+In this project, I found that conditions characteristic of fewer, larger rain events primarily lead to positive T/ET responses at moderate soil moisture levels (within the event duration). Overall, dry sites responded more strongly to SM pulses, in line with findings from studies on other aspects of plant functioning [@feldman_plant_2024; @feldman_landscape-scale_2021]. However, even though responses at mesic sites were generally not found to be significant, their median response curves did not differ substantially in their shape from those at drylands, even though a much shorter response time would have been expected for the former. Instead, most curves showed a lagged peak 3 days after the initial pulse. For the dryland sites, this lag can be explained by slow rehydration and growth.
+With this project, I provided a first overview of response trends of T/ET to rain pulses under different antecedent soil moisture levels and pulse magnitudes.
+
+In the analysis, I focused on median responses which were positive under many conditions. However, I did not address either the total amount of ET (and hence the latent heat) during the drydown event or the implications of larger but fewer rainfall events on total yearly fluxes. For example, extremely dry soils have a lower capacity for infiltration, such that more water could be lost to runoff instead of being used for ET. This might not be reflected in a changed T/ET ratio, but the loss of latent heat has potential implications for prolonging or intensifying heat waves (which would in turn further deplete SM). The same applies to the phases between pulse events, which would likely experience declining ET rates as SM levels drop. 
+
+Additionally, the following aspects could be addressed in future studies:
+
+- Further investigate what conditions and mechanisms cause a positive vs. negative vs. no response during a given event (particularly at mesic sites). VPD could play an important role here as it affects E differently than T, and it is included in the ancillary NEON data.
+
+- Compare if results are robust across different high-frequency methods, and potentially also more common ET partitioning approaches such as the ones by @nelson_ecosystem_2020.
+
+- Attribute positive response after pulses to either slow rehydration or growth, for example by linking responses to changes in the leaf area index (LAI) as done by @feldman2021patterns.
+
+- Separate out the interception component, since CEC cannot distinguish between interception evaporation and transpiration (because both come from the canopy). For example, @lian_recent_2022 used physics-constrained machine learning on flux tower ET to estimate interception. However, while this step would be relevant for quantifying total annual T, it would likely not fundamentally alter the trends observed in my T/ET analysis, since interception evaporation usually only persists for 2-8 hours after the rain.
+
+- Further distinguish based on primary vegetation (grassland, forest).
+
+- Include the timing of the drydown event. In their review, @feldman_plant_2024 mention that phenology can affect the sensitivity of plants to drydown events, with the beginning of the growing season as the most sensitive phase. A future study could investigate the interaction between event characteristics (antecedent soil moisture and pulse magnitude) and phenological stage on response sign and magnitude.
+
+The prerequisite for robust future studies will be to increase sample size, for example by using a  reliable gap-filling method. Based on soil moisture data, 943 pulse-drydown events were initially identified. However, only 237 (25.1%) of these events were included in the analysis since they fulfilled the requirement of 70% data availability on days -1 to 4 after the pulse. A larger sample size would be especially important for increasing the robustness of the findings regarding dryland sites, which only contributed 16.9% of the events.
+
+Recently, @chen_shifts_2026 investigated the effects of heatwaves on ET components using the same dataset by @zahn_observational_2024. The authors computed daily estimates by averaging across the five partitioning methods. However, they did not disclose how missing values were handled during this daily aggregation.
+
+Furthermore, the dataset by @zahn_observational_2024 only covers the years 2019-2023. By now, at least two more years of raw eddy covariance data is available from NEON, which could be processes into T and E data using the methodology and code provided by @zahn_observational_2024. This would enable the identfication of more drydown events as well as increase the interannual variability represented in the data, making for example the classification into the event classes based on the median across events at each individual site more reliable.
+
+
+# Appendix
+
+![Mean daytime transpiration as a function of missing data rate. probs shows the value range in which a given percentile of the data is located. 70% (red line) was chosen as the minimum threshold. ](plots/mean_tr_by_data_availability.png){#fig-missing-rate width="400"}
+
+![Results of Mann-Whitney U test comparing observed and synthetic T/ET values during pulse-drydown events. p-values below 0.05 indicate significant difference. Synthetic data obtained from null models where T/ET is independent of soil moisture.](plots/null_model_comp.png){#fig-null-mod width="550"}
+
+<!-- ![Values on bars show p-value of Mann-Whitney U test, were a value below 0.05 indicates a significant difference in the mean of the two groups.](plots/mwu_by_class_dryland_rel.png) -->
+
+
+# References
+
